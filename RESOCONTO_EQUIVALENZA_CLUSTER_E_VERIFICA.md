@@ -182,9 +182,9 @@ Quando RENUVER controlla la città a sinistra, va a interrogare le regole soprav
     - *Eliminazione degli Estremi* (selezione della regola centrale).
 3. **Efficacia Bilaterale**: Il pruning genera un $\Sigma'$ pulito che **alleggerisce la generazione** (meno candidate inutili da destra) e **rende rapido e affidabile la consistenza semantica** (controlli non ridondanti da sinistra).
 
-## Suggerimenti e To-Do per l'Implementazione dell'Agent
+## 5. Approfondimenti Implementativi e Valutazione Sperimentale
 
-Questa sezione raccoglie le indicazioni operative, la gestione di un caso limite fondamentale nell'algoritmo di clustering (gestione dei valori mancanti negli attributi LHS) e le metriche formali da tracciare nei test sperimentali di benchmark.
+Questa sezione approfondisce la gestione di un caso limite fondamentale nell'algoritmo di clustering (la gestione dei valori mancanti negli attributi LHS) e formalizza le metriche ufficiali da tracciare nei test sperimentali di benchmark.
 
 ---
 
@@ -194,64 +194,87 @@ Questa sezione raccoglie le indicazioni operative, la gestione di un caso limite
 Quando confrontiamo due regole candidate per verificare se ammettono lo stesso insieme di tuple candidate (cioè se $R_1 \Leftrightarrow R_2$), rischiamo un **falso negativo** dovuto alla presenza di valori mancanti (`?` o `NULL`) nel dataset.
 
 Supponiamo che $R_1$ utilizzi un solo attributo a sinistra (`Nome`), mentre $R_2$ ne utilizzi due (`Nome` e `Tipo`):
-- Per una tupla candidata $t_1$ che ha il `Nome` presente e compatibile ma ha `Tipo = ?` (mancante):
-  - $R_1$ calcola la distanza su `Nome`, verifica che rispetta la soglia e **ammette $t_1$** tra le candidate.
-  - $R_2$, dovendo valutare anche `Tipo`, trova un valore mancante (`?`). In RENUVER la distanza su attributi nulli restituisce il sentinella `-1` (condizione non soddisfatta), quindi $R_2$ **non ammette $t_1$**.
+- Per una tupla candidata che ha il `Nome` presente e compatibile ma ha `Tipo = ?` (mancante):
+  - $R_1$ calcola la distanza su `Nome`, verifica che rispetta la soglia e **ammette la tupla** tra le candidate.
+  - $R_2$, dovendo valutare anche `Tipo`, trova un valore mancante (`?`). In RENUVER la distanza su attributi nulli restituisce il sentinella `-1` (condizione non soddisfatta), quindi $R_2$ **non ammette la tupla**.
 
-Se l'algoritmo confronta gli insiemi di candidati in modo ingenuo, vedrà che $t_1 \in \text{Candidati}(R_1)$ ma $t_1 \notin \text{Candidati}(R_2)$. Se ci sono diverse tuple con `Tipo` mancante, la sovrapposizione scende sotto la soglia di tolleranza e l'algoritmo conclude erroneamente che le due regole non sono equivalenti, mettendole in cluster diversi!
+Se l'algoritmo confrontasse gli insiemi di candidati in modo ingenuo, vedrebbe che la tupla appartiene a $\text{Candidati}(R_1)$ ma non a $\text{Candidati}(R_2)$. In presenza di tuple con `Tipo` mancante, la percentuale di sovrapposizione scenderebbe sotto la soglia di tolleranza, portando a concludere erroneamente che le due regole non sono equivalenti e inserendole in cluster diversi.
 
-In realtà, $R_2$ non ammette $t_1$ **non per una discrepanza semantica** (non è un ristorante di cucina incompatibile), ma **solo ed esclusivamente perché l'attributo `Tipo` è mancante**.
+In realtà, $R_2$ non ammette quella tupla **non per una reale discrepanza semantica** (non è un ristorante di cucina incompatibile), ma **solo ed esclusivamente perché l'attributo `Tipo` è mancante**.
 
-#### Esempio Dimostrativo:
+---
 
-Consideriamo una tupla incompleta $t_{\text{inc}}$ e le tuple candidate presenti nel dataset:
+#### Regola Operativa:
+> **Principio di Equivalenza su Dati Incompleti**: Se la discrepanza tra l'insieme di candidati ammessi da $R_1$ e quello ammesso da $R_2$ differisce **esclusivamente per quelle tuple che $R_2$ non ha potuto ammettere a causa di un valore mancante presente sull'attributo differenziale del suo LHS** (nell'esempio `Tipo`), allora le due regole **DEVONO comunque essere considerate semanticamente equivalenti e raggruppate nello stesso cluster**.
+>
+> In termini operativi, la sovrapposizione reciproca tra $R_1$ e $R_2$ viene calcolata sulle tuple in cui gli attributi di entrambe le regole sono presenti (valutabili). In questo modo, le tuple non valutabili per assenza del dato non penalizzano l'equivalenza: $R_2$ entra nello stesso cluster di $R_1$ e, in virtù del principio di **Eliminazione delle Condizioni Ridondanti**, $R_2$ viene eliminata mantenendo $R_1$ come unica rappresentante.
+
+---
+
+#### Esempio Dimostrativo con 10 Ristoranti Candidati
+
+Consideriamo una tupla incompleta $t_{\text{inc}}$ e un insieme di 10 ristoranti candidati presenti nel database:
 
 | Ruolo | ID | Nome | Indirizzo | Tipo | Città |
 | :---: | :---: | :--- | :--- | :---: | :--- |
 | **Incompleta ($t_{\text{inc}}$)** | **0** | Sushi | Via Roma 10 | giapponese | **? (MANCANTE)** |
-| *Candidata ($t_1$)* | **1** | Sushi Bar | Corso Como 1 | **? (NULL)** | Milano |
-| *Altra ($t_2$)* | **2** | Trattoria da Mario | Via Napoli 30 | italiano | Napoli |
+| *Candidata ($t_1$)* | **1** | Sushi Bar | Corso Como 1 | giapponese | Milano |
+| *Candidata ($t_2$)* | **2** | Sushi Zen | Via Dante 5 | giapponese | Milano |
+| *Candidata ($t_3$)* | **3** | Sushi Kyo | Via Larga 8 | giapponese | Milano |
+| *Candidata ($t_4$)* | **4** | Sushi Plaza | Viale Monza 12 | giapponese | Milano |
+| *Candidata ($t_5$)* | **5** | Sushi Tokyo | Corso Garibaldi 15 | giapponese | Milano |
+| *Candidata ($t_6$)* | **6** | Sushi Wok | Via Torino 22 | giapponese | Milano |
+| *Candidata ($t_7$)* | **7** | Sushi House | Via Manzoni 30 | giapponese | Milano |
+| *Candidata ($t_8$)* | **8** | Sushi Express | Piazza Duomo 4 | giapponese | Milano |
+| *Candidata ($t_9$)* | **9** | Sushi Corner | Via Brera 9 | **? (NULL)** | Milano |
+| *Candidata ($t_{10}$)* | **10** | Sushi Point | Via Ripamonti 14 | **? (NULL)** | Milano |
 
 Confrontiamo le due regole con `Città` a destra (RHS):
 - **$R_1$**: `Se dist(Nome) <= 5 --> dist(Città) <= 0`
 - **$R_2$**: `Se dist(Nome) <= 5 E dist(Tipo) <= 1 --> dist(Città) <= 0`
 
-Analisi sulla tupla $t_1$:
-1. Per **$R_1$**: `dist(Nome)` tra la tupla 0 e la tupla 1 è 4 ($\le 5$). $R_1$ ammette $t_1$ come candidata donatrice valida.
-2. Per **$R_2$**: la condizione su `Nome` è soddisfatta ($4 \le 5$), ma su $t_1$ l'attributo `Tipo` è nullo (`?`). $R_2$ non può validare la condizione sul tipo, quindi scarta $t_1$.
+**Analisi del comportamento delle regole**:
+1. **Regola $R_1$**: valuta esclusivamente l'attributo `Nome`. Tutti i 10 ristoranti hanno un nome simile a "Sushi" (distanza $\le 5$). Di conseguenza, $R_1$ ammette **tutti e 10 i ristoranti**:
+   $$\text{Candidati}(R_1) = \{t_1, t_2, t_3, t_4, t_5, t_6, t_7, t_8, t_9, t_{10}\}$$
+2. **Regola $R_2$**: valuta sia `Nome` che `Tipo`:
+   - Per i ristoranti da $t_1$ a $t_8$: `dist(Nome) <= 5` è verificata e `dist(Tipo) <= 1` è verificata (entrambi giapponesi, distanza 0). Vengono tutti ammessi.
+   - Per i ristoranti $t_9$ e $t_{10}$: `dist(Nome) <= 5` è verificata, ma l'attributo `Tipo` è nullo (`?`). RENUVER restituisce distanza `-1`, quindi $R_2$ non può validare la condizione e scarta entrambe le tuple.
+   $$\text{Candidati}(R_2) = \{t_1, t_2, t_3, t_4, t_5, t_6, t_7, t_8\}$$
 
-Senza un'apposita gestione, $R_2$ finirebbe in un cluster separato invece di essere accorpata con $R_1$.
+**Applicazione della Regola Operativa**:
+- La discrepanza tra i due insiemi è costituita unicamente dalle tuple $\{t_9, t_{10}\}$.
+- $R_2$ non ha ammesso $t_9$ e $t_{10}$ **non perché fossero ristoranti di tipologia incompatibile** (es. pizzerie o trattorie), ma **esclusivamente perché il campo `Tipo` non era valorizzato**.
+- Sui dati in cui entrambi gli attributi sono presenti e valutabili (le tuple da $t_1$ a $t_8$), $R_1$ ed $R_2$ prendono **esattamente le stesse decisioni (8 su 8, 100% di concordanza)**.
+- Pertanto, la discrepanza dovuta ai dati mancanti viene neutralizzata: $R_1$ ed $R_2$ vengono riconosciute come **semanticamente equivalenti ($R_1 \Leftrightarrow R_2$) e raggruppate nello stesso cluster**.
 
-#### Come Deve Comportarsi l'Algoritmo (Requisito Operativo per l'Agent):
-> **Regola Operativa**: Se la discrepanza tra l'insieme di candidati ammessi da $R_1$ e quello ammesso da $R_2$ differisce **esclusivamente per quelle tuple che $R_2$ non ha potuto ammettere a causa di un valore mancante presente sull'attributo differenziale del suo LHS** (nell'esempio `Tipo`), allora le due regole **DEVONO comunque essere considerate semanticamente equivalenti e raggruppate nello stesso cluster**.
-
-In termini di implementazione:
-- Quando si misura la copertura reciproca tra $R_1$ e $R_2$, la sovrapposizione deve essere calcolata sulle tuple in cui gli attributi di entrambe le regole sono presenti (non mancanti), **oppure** le tuple scartate unicamente a causa di un valore nullo sull'attributo addizionale di $R_2$ non devono penalizzare l'equivalenza.
-- In questo modo $R_2$ entra correttamente nel cluster di $R_1$, e applicando il principio dell'**Eliminazione delle Condizioni Ridondanti**, $R_2$ verrà eliminata lasciando $R_1$ come unica rappresentante.
+**Esito finale del Pruning**:
+All'interno del cluster, il Criterio 1 (*Eliminazione delle Condizioni Ridondanti*) confronta la complessità del lato sinistro:
+- $R_1$ richiede 1 solo controllo (`Nome`).
+- $R_2$ richiede 2 controlli (`Nome` e `Tipo`), introducendo calcoli superflui senza alcun potere discriminante reale.
+- **$R_2$ viene eliminata e $R_1$ viene mantenuta come unica regola rappresentante**.
 
 ---
 
-### 2. Metriche Formali per i Test di Benchmark (To-Do Sperimentale)
+### 2. Metriche Formali per i Test di Benchmark
 
-Quando l'agent eseguirà i test comparativi tra RENUVER con $\Sigma$ (originale) e RENUVER con $\Sigma'$ (potato dal nostro clustering), i report dovranno includere una tabella riassuntiva basata sulle **metriche ufficiali del paper di RENUVER**:
+Nei test comparativi tra l'esecuzione di RENUVER con l'insieme di regole originale ($\Sigma$) e l'esecuzione con l'insieme potato dal nostro clustering ($\Sigma'$), la valutazione sperimentale si basa sulle **cinque metriche ufficiali di riferimento**:
 
 1. **Precision**:
    $$\text{Precision} = \frac{\text{Numero di celle imputate correttamente}}{\text{Numero totale di celle imputate}}$$
-   Misura l'accuratezza delle imputazioni rispetto al ground truth (`TupleIniziali`). Vogliamo verificare che il pruning non degradi la qualità delle celle riempite.
+   Misura l'accuratezza delle imputazioni rispetto al ground truth (`TupleIniziali`). Permette di verificare che la riduzione delle regole non introduca errori o degradi la correttezza dei valori ricostruiti.
 
 2. **Recall**:
    $$\text{Recall} = \frac{\text{Numero di celle imputate correttamente}}{\text{Numero totale di celle mancanti iniettate}}$$
-   Misura la percentuale di valori mancanti totali che l'algoritmo è riuscito a ricostruire. Ci si aspetta un fisiologico e controllato trade-off rispetto alla versione non potata.
+   Misura la percentuale complessiva di valori mancanti che il sistema è riuscito a ricostruire fedelmente rispetto al totale delle celle vuote presenti nel dataset.
 
 3. **F1-Score**:
    $$\text{F1} = 2 \cdot \frac{\text{Precision} \cdot \text{Recall}}{\text{Precision} + \text{Recall}}$$
-   La media armonica tra Precision e Recall, che sintetizza il compromesso complessivo di accuratezza dell'algoritmo.
+   Media armonica tra Precision e Recall, che sintetizza in un unico indicatore il bilanciamento complessivo tra accuratezza e copertura dell'algoritmo di imputazione.
 
-4. **Speed / Runtime (Velocità di Esecuzione)**:
-   Il tempo impiegato da RENUVER (in secondi):
+4. **Speedup (Velocità di Esecuzione)**:
    $$\text{Speedup (\%)} = \frac{t_{\text{originale}} - t_{\text{potato}}}{t_{\text{originale}}} \times 100$$
-   Misura il guadagno prestazionale: l'obiettivo primario del nostro pruning è velocizzare drasticamente l'algoritmo sfruttando la complessità quadratica rispetto a $|\Sigma'|$.
+   Misura il guadagno prestazionale in termini di tempo di parete (in secondi) impiegato dal processo di imputazione. Rappresenta l'obiettivo cardine del pruning: abbattere i tempi di esecuzione sfruttando la complessità quadratica di RENUVER rispetto alla dimensione di $\Sigma'$.
 
 5. **Pruning Ratio (Percentuale di Riduzione delle Regole)**:
    $$\text{Riduzione (\%)} = \frac{|\Sigma| - |\Sigma'|}{|\Sigma|} \times 100$$
-   Indica la percentuale di regole ridondanti scartate a monte dal nostro clustering semantico.
+   Indica la percentuale netta di RFD ridondanti scartate a monte dall'algoritmo di clustering semantico rispetto al catalogo iniziale.

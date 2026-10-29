@@ -1,44 +1,65 @@
 #!/usr/bin/env python3
-"""
-potatura_semantica_rfd.py
-
-Potatura semantica delle RFD di RENUVER basata sull'**implicazione reciproca
-sui donatori** (Fase 1).
-
-Che cosa fa
------------
-Una RFD serve a imputare un valore: la tupla incompleta ``t_inc`` (con ``?``
-sull'attributo di destra) e una tupla donatrice ``t_don`` (che quel valore ce
-l'ha). La regola ammette la coppia ``(t_inc, t_don)`` se tutte le condizioni
-del lato sinistro sono rispettate. Il programma:
-
-1. legge il file RFD e il dataset;
-2. per ogni regola calcola l'insieme dei donatori ammessi, cioè le coppie
-   asimmetriche ``(t_inc, t_don)`` con ``t_inc`` mancante sul RHS e ``t_don``
-   presente;
-3. raggruppa le regole per stesso RHS e stessa soglia RHS (la soglia 0 resta
-   isolata);
-4. dentro ogni gruppo calcola la copertura reciproca
-   ``Cov(A->B) = |A ∩ B| / |A|`` e considera equivalenti due regole se
-   ``min(Cov(A->B), Cov(B->A)) >= 1 - epsilon``;
-5. forma cluster compatti (complete linkage) e sceglie una sola regola
-   rappresentante con due soli criteri: eliminazione delle condizioni
-   ridondanti (LHS più sintetico) e scelta baricentrica (regola centrale);
-6. scrive il file potato e un report leggibile.
-
-Il file potato conserva l'header originale e le righe originali delle regole
-scelte; la rappresentante viene scritta nella posizione della prima regola del
-suo cluster, per non alterare l'ordine interno dei cluster di RENUVER.
-
-Uso
----
-    python potatura_semantica_rfd.py --dataset restaurant --threshold 6
-    python potatura_semantica_rfd.py --dataset restaurant --threshold 6 --epsilon 0.15
-    python potatura_semantica_rfd.py --rfd path/rfd.csv --dataset-file path/dataset.csv
-
-In questa fase il programma è pensato per essere eseguito solo su restaurant;
-le configurazioni di bridges e glass sono pronte per i test successivi.
-"""
+# potatura_semantica_rfd.py
+#
+# Motore di potatura semantica delle RFD di RENUVER.
+#
+# Ruolo nel flusso
+# ----------------
+# RENUVER usa un insieme di RFDc per imputare valori mancanti. Molte regole
+# descrivono lo stesso comportamento su tuple diverse e possono essere
+# raggruppate. Questo modulo legge le RFD e il dataset con i ``?``, costruisce
+# per ogni regola l'insieme delle coppie donatrici ammesse e sostituisce ogni
+# cluster di regole equivalenti con una sola regola rappresentante. Il risultato
+# è un file RFD più snello, pronto per il JAR, con lo stesso formato dell'input.
+#
+# Come funziona
+# -------------
+# 1. ``parse_rfd_file`` legge header e regole; ``Relation`` carica il dataset e
+#    prepara le matrici di distanza compatibili con RENUVER.
+# 2. ``compute_donor_info`` calcola, per ogni regola, la maschera delle coppie
+#    ``(t_inc, t_don)`` ammesse e la maschera delle coppie in cui tutto il LHS
+#    è presente.
+# 3. Le regole sono raggruppate per ``(RHS, soglia RHS)``; dentro ogni gruppo
+#    ``cluster_group`` usa la copertura reciproca sui donatori e il complete
+#    linkage per formare cluster compatti.
+# 4. ``choose_representative`` applica soltanto due criteri: eliminazione delle
+#    condizioni ridondanti (LHS minimo) e scelta della regola più centrale.
+# 5. ``prune`` produce l'elenco delle rappresentanti; ``build_report`` genera il
+#    resoconto; il ``main`` scrive CSV e report.
+#
+# Criteri di scelta (solo due)
+# ----------------------------
+# - **Condizioni ridondanti**: a parità di comportamento, si preferisce la regola
+#   con meno attributi nel LHS.
+# - **Regola centrale**: tra le regole rimaste, si sceglie quella che minimizza
+#   la somma delle distanze dalle altre; a parità vince la prima nel file.
+#
+# Non esiste un terzo criterio di supporto: le regole con pochi donatori non
+# vengono escluse per questo motivo. La soglia RHS 0 richiede solo un vincolo
+# operativo: la rappresentante non deve essere una regola chiave.
+#
+# Gestione dei valori mancanti
+# ----------------------------
+# Una coppia con un attributo mancante su uno dei due lati non è valutabile da
+# entrambe le regole e viene esclusa dal confronto di copertura. In questo modo
+# un attributo LHS in più non penalizza l'equivalenza se i suoi valori mancano.
+# La regola è descritta in ``donor_mask``, ``coverage_pair`` e ``similarity``.
+#
+# Output
+# ------
+# Il CSV potato conserva l'header originale e le righe originali delle regole
+# scelte. La rappresentante viene scritta nella posizione della prima regola del
+# suo cluster, per preservare l'ordine interno usato da RENUVER. Il report
+# Markdown viene salvato nella cartella della soglia.
+#
+# Uso
+# ---
+#     python potatura_semantica_rfd.py --dataset restaurant --threshold 6
+#     python potatura_semantica_rfd.py --dataset restaurant --threshold 6 --epsilon 0.15
+#     python potatura_semantica_rfd.py --rfd path/rfd.csv --dataset-file path/dataset.csv
+#
+# Il modulo supporta restaurant, bridges e glass. Per glass il dataset va
+# passato con l'header allineato alle RFD (``--dataset-file``), come fa TestHub.
 
 from __future__ import annotations
 
@@ -99,24 +120,44 @@ DEFAULT_EPSILON = 0.20
 # --------------------------------------------------------------------------- #
 # Lettura delle RFD
 # --------------------------------------------------------------------------- #
+# Rappresenta una RFDc letta dal file, con schema e riga originale.
+#
+# I campi sono:
+# - ``index``: posizione della regola nel file, usata come identificatore;
+# - ``rhs``: nome dell'attributo di destra;
+# - ``thresholds``: una soglia per ogni attributo dello schema, allineata a
+#   ``attributes``; ``None`` significa che l'attributo non è usato nel LHS;
+# - ``raw``: riga originale, conservata per riscrivere il CSV senza perdere
+#   formattazione o separatori.
+#
+# La cella del RHS contiene la soglia RHS, non un termine LHS.
 @dataclass
 class RFD:
-    """Una RFD letta dal file.
-
-    ``thresholds`` è allineato con gli attributi del file. La cella
-    dell'attributo RHS contiene la soglia RHS, non un termine LHS.
-    """
-
     index: int
     rhs: str
     thresholds: tuple[float | None, ...]
     raw: str
 
+    # Restituisce la soglia LHS associata a un attributo della regola.
+    #
+    # @param attributes: schema completo, nello stesso ordine del file RFD.
+    # @param attribute: nome dell'attributo da cercare.
+    # @return: la soglia come float, oppure ``None`` se l'attributo non è
+    #     attivo nel LHS.
+    # @throws ValueError: se ``attribute`` non appartiene allo schema.
     def threshold_of(self, attributes: tuple[str, ...], attribute: str) -> float | None:
         return self.thresholds[attributes.index(attribute)]
 
+    # Elenca gli attributi LHS attivi della regola in ordine alfabetico.
+    #
+    # L'ordine alfabetico rende stabile la rappresentazione canonica e i
+    # confronti tra regole. Il RHS è sempre escluso, anche se la sua cella
+    # contiene una soglia.
+    #
+    # @param attributes: schema completo della relazione.
+    # @return: tupla ordinata degli attributi con soglia non nulla.
+    # @throws ValueError: se lo schema non è coerente con le soglie.
     def lhs_attributes(self, attributes: tuple[str, ...]) -> tuple[str, ...]:
-        """Attributi LHS attivi, in ordine alfabetico (ordine stabile)."""
         return tuple(
             sorted(
                 a for a in attributes
@@ -124,12 +165,26 @@ class RFD:
             )
         )
 
+    # Restituisce la soglia del lato destro, obbligatoria per la regola.
+    #
+    # @param attributes: schema completo della relazione.
+    # @return: la soglia RHS come float.
+    # @throws ValueError: se la cella RHS è vuota o contiene un token nullo.
     def rhs_threshold(self, attributes: tuple[str, ...]) -> float:
         value = self.threshold_of(attributes, self.rhs)
         if value is None:
             raise ValueError(f"RFD {self.index}: RHS threshold is missing")
         return float(value)
 
+    # Costruisce la forma leggibile della regola per report e messaggi.
+    #
+    # Esempio: ``city <- (addr<=2, name<=4) [RHS<=0]``. Le soglie sono
+    # formattate con ``:g`` per evitare zeri decimali inutili.
+    #
+    # @param attributes: schema completo della relazione.
+    # @return: stringa compatta con LHS ordinato e soglia RHS.
+    # @throws ValueError: se manca la soglia RHS o un attributo non è nello
+    #     schema.
     def canonical(self, attributes: tuple[str, ...]) -> str:
         lhs = ", ".join(
             f"{a}<={self.threshold_of(attributes, a):g}"
@@ -138,6 +193,20 @@ class RFD:
         return f"{self.rhs} <- ({lhs}) [RHS<={self.rhs_threshold(attributes):g}]"
 
 
+# Legge un file RFDc e restituisce schema e regole pronte per il pruning.
+#
+# Il formato atteso è un CSV con separatore ``;``: la prima cella
+# dell'header è ``RHS``, le altre sono i nomi degli attributi. Ogni riga
+# successiva contiene il nome del RHS seguito da una soglia per colonna; i
+# token nulli (``?``, stringa vuota, ``NULL``, ecc.) diventano ``None``.
+#
+# @param path: percorso del file RFDc da leggere.
+# @return: una coppia ``(attributes, rfds)``: lo schema ordinato e la lista
+#     di ``RFD`` con indice progressivo e riga originale.
+# @throws FileNotFoundError: se il file non esiste.
+# @throws ValueError: se il file è vuoto, l'header non inizia con ``RHS``,
+#     una riga ha un numero di celle errato, il RHS non è nello schema o
+#     manca la soglia RHS.
 def parse_rfd_file(path: Path) -> tuple[tuple[str, ...], list[RFD]]:
     lines = [
         line.rstrip("\r\n")
@@ -181,8 +250,16 @@ def parse_rfd_file(path: Path) -> tuple[tuple[str, ...], list[RFD]]:
 # --------------------------------------------------------------------------- #
 # Distanze e relazione
 # --------------------------------------------------------------------------- #
-def _levenshtein_py(a: str, b: str) -> int:
-    """Distanza di edit grezza (fallback se rapidfuzz non è disponibile)."""
+# Calcola la distanza di edit con programmazione dinamica pura.
+#
+# È il fallback usato quando ``rapidfuzz`` non è installato. La distanza è
+# il numero minimo di inserimenti, cancellazioni e sostituzioni per
+# trasformare ``a`` in ``b``.
+#
+# @param a: prima stringa; può essere vuota.
+# @param b: seconda stringa; può essere vuota.
+# @return: intero non negativo; zero se le stringhe sono uguali.
+def _levenshtein_python(a: str, b: str) -> int:
     if a == b:
         return 0
     if not a:
@@ -190,20 +267,29 @@ def _levenshtein_py(a: str, b: str) -> int:
     if not b:
         return len(a)
     previous = list(range(len(b) + 1))
-    for i, ca in enumerate(a, start=1):
+    for i, char_a in enumerate(a, start=1):
         current = [i]
-        for j, cb in enumerate(b, start=1):
+        for j, char_b in enumerate(b, start=1):
             current.append(
                 min(
                     current[j - 1] + 1,
                     previous[j] + 1,
-                    previous[j - 1] + (ca != cb),
+                    previous[j - 1] + (char_a != char_b),
                 )
             )
         previous = current
     return previous[-1]
 
 
+# Costruisce la matrice delle distanze di edit tra due liste di valori.
+#
+# Usa ``rapidfuzz`` quando disponibile, altrimenti il fallback Python. La
+# matrice è usata per i valori testuali di una colonna ``D``/``B``.
+#
+# @param left: valori della prima lista; può essere vuota.
+# @param right: valori della seconda lista; può essere vuota.
+# @return: array ``float64`` di forma ``(len(left), len(right))``; se una
+#     lista è vuota la forma corrispondente ha dimensione zero.
 def _levenshtein_matrix(left: list[str], right: list[str]) -> np.ndarray:
     if _HAS_RAPIDFUZZ:
         return np.asarray(
@@ -215,12 +301,20 @@ def _levenshtein_matrix(left: list[str], right: list[str]) -> np.ndarray:
     out = np.empty((len(left), len(right)), dtype=np.float64)
     for i, a in enumerate(left):
         for j, b in enumerate(right):
-            out[i, j] = _levenshtein_py(a, b)
+            out[i, j] = _levenshtein_python(a, b)
     return out
 
 
+# Converte una lista di valori in float solo se è tutta numerica.
+#
+# Serve a scegliere il ramo numerico della distanza ``D``. Un solo valore
+# non numerico o ``NaN`` fa fallire la conversione e attiva il ramo
+# testuale.
+#
+# @param values: valori presenti in una colonna, senza celle mancanti.
+# @return: array ``float64`` allineato a ``values``, oppure ``None`` se la
+#     lista è vuota, contiene testo o contiene ``NaN``.
 def _try_parse_numeric(values: list[str]) -> np.ndarray | None:
-    """Restituisce un array di float se *tutti* i valori sono numerici."""
     if not values:
         return None
     out = np.empty(len(values), dtype=np.float64)
@@ -235,18 +329,28 @@ def _try_parse_numeric(values: list[str]) -> np.ndarray | None:
     return out
 
 
+# Relazione tabellare con le distanze pair-wise compatibili con RENUVER.
+#
+# I tipi di colonna seguono il JAR:
+# - ``D``: se entrambi i valori sono numerici usa la differenza assoluta,
+#   altrimenti la distanza di edit;
+# - ``C``: differenza tra i codici del primo carattere;
+# - ``B``: nel JAR il ramo booleano è codice morto, quindi ricade nel ramo
+#   generico (numerico oppure edit distance).
+#
+# Le matrici sono calcolate in modo lazy e memorizzate in ``_matrices``. Una
+# cella con valore mancante ha distanza ``-1`` e non è mai ammessa da una
+# condizione LHS.
 class Relation:
-    """Relazione con distanze RENUVER-compatibili.
-
-    Tipi di colonna (come nel JAR):
-      * ``D``: se entrambi i valori sono numerici, differenza assoluta;
-        altrimenti distanza di edit grezza.
-      * ``C``: differenza tra i codici del primo carattere.
-      * ``B``: nel JAR il ramo booleano di ``calculatePattern`` è codice
-        morto, quindi una colonna ``B`` ricade nel ramo generico (numerico
-        oppure edit distance).
-    """
-
+    # Inizializza una relazione già caricata in memoria.
+    #
+    # @param attributes: nomi delle colonne, nell'ordine dello schema RFD.
+    # @param rows: righe della relazione; ``None`` rappresenta un valore
+    #     mancante.
+    # @param types: un tipo ``D``, ``C`` o ``B`` per ogni colonna.
+    # @param source: percorso del file di origine, usato nei messaggi.
+    # @param mapping: ``"name"`` se l'header del dataset coincide con lo
+    #     schema RFD, ``"position"`` se i nomi sono diversi ma l'ordine sì.
     def __init__(
         self,
         attributes: tuple[str, ...],
@@ -262,10 +366,26 @@ class Relation:
         self.mapping = mapping
         self._matrices: dict[str, np.ndarray] = {}
 
+    # Numero di righe della relazione.
     @property
     def n(self) -> int:
         return len(self.rows)
 
+    # Carica un dataset CSV e verifica che sia compatibile con le RFD.
+    #
+    # Il file usa ``;`` come separatore. I token nulli diventano ``None``.
+    # Se l'header coincide con ``expected_attributes`` il mapping è per nome;
+    # se ha lo stesso numero di colonne ma nomi diversi (per esempio glass
+    # ``A..K`` contro RFD ``ID..Type``) il mapping è per posizione.
+    #
+    # @param path: percorso del dataset con i valori mancanti.
+    # @param expected_attributes: schema atteso, ricavato dal file RFD.
+    # @param types: tipi delle colonne, uno per attributo.
+    # @return: una nuova ``Relation`` pronta per il calcolo delle distanze.
+    # @throws FileNotFoundError: se il dataset non esiste.
+    # @throws ValueError: se il file è vuoto, una riga ha un numero di celle
+    #     diverso dall'header, il numero di colonne non coincide con lo
+    #     schema o il numero di tipi non coincide con gli attributi.
     @classmethod
     def load(
         cls,
@@ -310,10 +430,19 @@ class Relation:
         return cls(expected_attributes, rows, types, path, mapping)
 
     # ------------------------------------------------------------- distanze
+    # Calcola e memorizza la matrice delle distanze di una colonna.
+    #
+    # Il calcolo è lazy: la matrice viene costruita alla prima richiesta e
+    # poi riusata. Per i valori mancanti la matrice contiene ``-1``.
+    #
+    # @param attribute: nome della colonna da elaborare.
+    # @return: matrice ``n x n`` di ``float64``; le posizioni con almeno un
+    #     valore mancante valgono ``-1``.
+    # @throws ValueError: se ``attribute`` non appartiene alla relazione.
     def _build_matrix(self, attribute: str) -> np.ndarray:
-        idx = self.attributes.index(attribute)
-        kind = self.types[idx]
-        values = [row[idx] for row in self.rows]
+        index = self.attributes.index(attribute)
+        kind = self.types[index]
+        values = [row[index] for row in self.rows]
         valid = [i for i, value in enumerate(values) if value is not None]
         present = [values[i] for i in valid]
         if not present:
@@ -323,11 +452,11 @@ class Relation:
 
         if kind == "C":
             codes = np.array([ord(value[0]) for value in present], dtype=np.int64)
-            sub = np.abs(codes[:, None] - codes[None, :]).astype(np.float64)
+            submatrix = np.abs(codes[:, None] - codes[None, :]).astype(np.float64)
         else:  # D, B: numerico se possibile, altrimenti edit distance
             numeric = _try_parse_numeric(present)
             if numeric is not None:
-                sub = np.abs(numeric[:, None] - numeric[None, :])
+                submatrix = np.abs(numeric[:, None] - numeric[None, :])
             else:
                 unique, inverse = np.unique(
                     np.array(present, dtype=object), return_inverse=True
@@ -335,20 +464,36 @@ class Relation:
                 unique_matrix = _levenshtein_matrix(
                     [str(v) for v in unique], [str(v) for v in unique]
                 )
-                sub = unique_matrix[np.ix_(inverse, inverse)]
+                submatrix = unique_matrix[np.ix_(inverse, inverse)]
 
         matrix = np.full((self.n, self.n), -1.0, dtype=np.float64)
-        matrix[np.ix_(valid, valid)] = sub
+        matrix[np.ix_(valid, valid)] = submatrix
         self._matrices[attribute] = matrix
         return matrix
 
+    # Restituisce la matrice delle distanze di una colonna, costruendola se serve.
+    #
+    # @param attribute: nome della colonna.
+    # @return: matrice ``n x n`` già memorizzata o appena calcolata.
+    # @throws ValueError: se la colonna non esiste.
     def pair_matrix(self, attribute: str) -> np.ndarray:
         if attribute not in self._matrices:
             self._build_matrix(attribute)
         return self._matrices[attribute]
 
+    # Verifica se il LHS della RFD non ammette nessuna coppia distinta.
+    #
+    # È usata solo per le regole con soglia RHS 0: in quel caso una regola
+    # chiave non può essere una rappresentante operativa. La diagonale è
+    # esclusa perché una tupla non può essere donatrice di se stessa.
+    #
+    # @param rfd: regola da verificare.
+    # @param attributes: schema completo della relazione.
+    # @return: ``True`` se nessuna coppia ``(i, j)`` con ``i != j`` soddisfa
+    #     tutte le condizioni LHS; ``False`` altrimenti.
+    # @throws ValueError: se un attributo della regola non esiste o manca
+    #     una soglia.
     def is_key(self, rfd: RFD, attributes: tuple[str, ...]) -> bool:
-        """Una RFD è chiave se nessuna coppia soddisfa il suo lato sinistro."""
         admitted = np.ones((self.n, self.n), dtype=bool)
         for attribute in rfd.lhs_attributes(attributes):
             matrix = self.pair_matrix(attribute)
@@ -361,34 +506,72 @@ class Relation:
 # --------------------------------------------------------------------------- #
 # Insiemi di donatori
 # --------------------------------------------------------------------------- #
+# Raccoglie le maschere e le metriche di supporto di una singola RFD.
+#
+# I campi sono:
+# - ``rfd``: regola di origine;
+# - ``mask``: maschera 1D delle coppie ``(t_inc, t_don)`` ammesse;
+# - ``present_mask``: maschera 1D delle coppie in cui tutto il LHS è
+#   presente, indipendentemente dalle soglie;
+# - ``size``: numero di coppie ammesse (somma di ``mask``);
+# - ``lhs_size``: numero di attributi attivi nel LHS;
+# - ``key``: per la soglia RHS 0 indica che nessuna coppia soddisfa il LHS.
 @dataclass
 class DonorInfo:
-    """Insieme dei donatori ammessi da una RFD."""
-
     rfd: RFD
-    mask: np.ndarray       # 1D bool, coppie (t_inc, t_don) ammesse
-    present_mask: np.ndarray  # 1D bool, coppie in cui tutto il LHS è presente
+    mask: np.ndarray
+    present_mask: np.ndarray
     size: int
     lhs_size: int
-    key: bool              # solo per RHS 0: nessuna coppia soddisfa il LHS
+    key: bool
 
 
+# Separa le righe incomplete da quelle che possono fare da donatrici.
+#
+# Per il RHS scelto, ``t_inc`` sono le righe con valore mancante e
+# ``t_don`` quelle con valore presente. Gli indici sono posizioni nelle
+# righe della ``Relation`` e servono a costruire le maschere delle coppie.
+#
+# @param relation: relazione caricata in memoria.
+# @param attributes: schema completo, nello stesso ordine del dataset.
+# @param rhs: attributo di destra da analizzare.
+# @return: due array ``int64``: indici delle righe incomplete e indici delle
+#     righe donatrici. Se una delle due categorie è vuota, l'array
+#     corrispondente ha lunghezza zero.
+# @throws ValueError: se ``rhs`` non appartiene allo schema.
 def rhs_context(
     relation: Relation, attributes: tuple[str, ...], rhs: str
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Righe con RHS mancante (t_inc) e righe con RHS presente (t_don)."""
-    idx = attributes.index(rhs)
+    index = attributes.index(rhs)
     incomplete = np.array(
-        [i for i, row in enumerate(relation.rows) if row[idx] is None],
+        [i for i, row in enumerate(relation.rows) if row[index] is None],
         dtype=np.int64,
     )
     donors = np.array(
-        [i for i, row in enumerate(relation.rows) if row[idx] is not None],
+        [i for i, row in enumerate(relation.rows) if row[index] is not None],
         dtype=np.int64,
     )
     return incomplete, donors
 
 
+# Costruisce le maschere delle coppie ammesse e delle coppie valutabili.
+#
+# La maschera ``mask`` applica tutte le soglie LHS. La maschera ``present``
+# ignora le soglie e tiene solo le coppie in cui ogni attributo del LHS è
+# presente su entrambi i lati: serve a confrontare due regole senza
+# penalizzarle per valori mancanti. Una distanza ``-1`` (valore mancante)
+# esclude la coppia da entrambe le maschere.
+#
+# @param rfd: regola da valutare.
+# @param relation: relazione con le matrici di distanza.
+# @param attributes: schema completo della relazione.
+# @param incomplete: indici delle righe con RHS mancante.
+# @param donors: indici delle righe con RHS presente.
+# @return: due array 1D di ``bool`` allineati alle coppie in ordine
+#     ``(t_inc, t_don)``; se uno dei due contesti è vuoto restituisce due
+#     array vuoti.
+# @throws ValueError: se un attributo della regola non esiste o manca una
+#     soglia.
 def donor_mask(
     rfd: RFD,
     relation: Relation,
@@ -396,13 +579,6 @@ def donor_mask(
     incomplete: np.ndarray,
     donors: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Restituisce (coppie ammesse, coppie con tutto il LHS presente).
-
-    ``present`` non tiene conto delle soglie: serve a delimitare il confronto
-    tra due regole alle coppie che entrambe possono valutare. Una coppia con un
-    attributo mancante su uno dei due lati non è valutabile e non deve pesare
-    come una vera discrepanza semantica.
-    """
     if len(incomplete) == 0 or len(donors) == 0:
         empty = np.zeros(0, dtype=bool)
         return empty, empty
@@ -411,30 +587,42 @@ def donor_mask(
     for attribute in rfd.lhs_attributes(attributes):
         threshold = rfd.threshold_of(attributes, attribute)
         distances = relation.pair_matrix(attribute)
-        sub = distances[np.ix_(incomplete, donors)]
-        present &= sub >= 0
-        mask &= (sub >= 0) & (sub <= threshold)
+        submatrix = distances[np.ix_(incomplete, donors)]
+        present &= submatrix >= 0
+        mask &= (submatrix >= 0) & (submatrix <= threshold)
     return mask.ravel(), present.ravel()
 
 
+# Calcola le maschere dei donatori per tutte le regole di un file.
+#
+# I contesti ``(incomplete, donors)`` sono calcolati una sola volta per ogni
+# RHS e riusati per tutte le regole con lo stesso lato destro. Per le regole
+# con soglia RHS 0 viene anche verificato se sono chiave.
+#
+# @param rfds: regole lette dal file RFD.
+# @param attributes: schema completo della relazione.
+# @param relation: dataset con le matrici di distanza.
+# @return: un dizionario ``{indice_regola: DonorInfo}`` e un dizionario
+#     ``{rhs: (incomplete, donors)}`` con i contesti condivisi.
+# @throws ValueError: se una regola non è coerente con lo schema o se una
+#     matrice di distanza non può essere costruita.
 def compute_donor_info(
     rfds: list[RFD],
     attributes: tuple[str, ...],
     relation: Relation,
 ) -> tuple[dict[int, DonorInfo], dict[str, tuple[np.ndarray, np.ndarray]]]:
-    """Calcola l'insieme dei donatori per ogni RFD."""
     contexts: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for rhs in {rfd.rhs for rfd in rfds}:
         contexts[rhs] = rhs_context(relation, attributes, rhs)
 
-    infos: dict[int, DonorInfo] = {}
+    donor_infos: dict[int, DonorInfo] = {}
     for rfd in rfds:
         incomplete, donors = contexts[rfd.rhs]
         mask, present = donor_mask(rfd, relation, attributes, incomplete, donors)
         is_key = False
         if rfd.rhs_threshold(attributes) == 0.0:
             is_key = relation.is_key(rfd, attributes)
-        infos[rfd.index] = DonorInfo(
+        donor_infos[rfd.index] = DonorInfo(
             rfd=rfd,
             mask=mask,
             present_mask=present,
@@ -442,9 +630,25 @@ def compute_donor_info(
             lhs_size=len(rfd.lhs_attributes(attributes)),
             key=is_key,
         )
-    return infos, contexts
+    return donor_infos, contexts
 
 
+# Calcola la copertura reciproca tra due insiemi di donatori.
+#
+# La formula è ``Cov(A→B) = |A ∩ B| / |A|``. Se ``common`` è fornito, il
+# confronto viene ristretto alle coppie valutabili da entrambe le regole:
+# una coppia con un attributo mancante non entra né nel numeratore né nel
+# denominatore. Questo è il cuore della correzione per i valori mancanti.
+#
+# @param left: maschera booleana del primo insieme.
+# @param right: maschera booleana del secondo insieme.
+# @param size_left: cardinalità di ``left`` se già calcolata; altrimenti
+#     viene ricavata dalla maschera.
+# @param size_right: cardinalità di ``right`` se già calcolata.
+# @param common: maschera opzionale delle coppie valutabili da entrambe. Se
+#     presente, le cardinalità vengono ricalcolate dopo il filtro.
+# @return: coppia ``(Cov(left→right), Cov(right→left))``, oppure ``None``
+#     se una delle due cardinalità è zero o se le forme non coincidono.
 def coverage_pair(
     left: np.ndarray,
     right: np.ndarray,
@@ -452,14 +656,6 @@ def coverage_pair(
     size_right: int | None = None,
     common: np.ndarray | None = None,
 ) -> tuple[float, float] | None:
-    """Copertura reciproca ``(Cov(left->right), Cov(right->left))``.
-
-    ``Cov(A->B) = |A ∩ B| / |A|``. Se uno dei due insiemi è vuoto la copertura
-    non è definita e si restituisce ``None``. Se ``common`` è fornito, il
-    confronto è ristretto alle coppie valutabili da entrambe le regole: le
-    coppie con un valore mancante su un attributo del LHS di una delle due non
-    entrano né nel numeratore né nel denominatore.
-    """
     if left.shape != right.shape or left.size == 0:
         return None
     if common is not None:
@@ -479,25 +675,36 @@ def coverage_pair(
     return intersection / size_left, intersection / size_right
 
 
+# Calcola la similarità grezza, senza filtro sui valori mancanti.
+#
+# Serve solo per il debug e per il flag ``--verbose``: mostra quale sarebbe
+# la copertura se le coppie non valutabili non fossero escluse. Non usare
+# questo valore per il clustering.
+#
+# @param left: informazioni della prima regola.
+# @param right: informazioni della seconda regola.
+# @return: minimo delle due coperture grezze, oppure ``-1`` se non è
+#     definita.
 def similarity_raw(left: DonorInfo, right: DonorInfo) -> float:
-    """Similarità senza escludere le coppie con valori mancanti (debug)."""
     pair = coverage_pair(left.mask, right.mask, left.size, right.size)
     if pair is None:
         return -1.0
     return min(pair)
 
 
+# Misura l'equivalenza semantica tra due regole sul loro comune dominio.
+#
+# Il confronto è ristretto alle coppie in cui tutti gli attributi del LHS di
+# entrambe le regole sono presenti. In questo modo un attributo in più non
+# penalizza l'equivalenza quando i suoi valori mancano: la coppia non è
+# valutabile da entrambe e non è una vera discrepanza semantica.
+#
+# @param left: informazioni della prima regola.
+# @param right: informazioni della seconda regola.
+# @return: minimo tra le due coperture reciproche, in ``[0, 1]``; ``-1`` se
+#     la copertura non è definita (donor set vuoto o nessuna coppia
+#     valutabile), così le regole senza donatori non vengono mai fuse.
 def similarity(left: DonorInfo, right: DonorInfo) -> float:
-    """Similarità simmetrica: minimo delle due coperture.
-
-    Il confronto è ristretto alle coppie in cui **tutti** gli attributi del LHS
-    di entrambe le regole sono presenti. In questo modo un attributo in più non
-    penalizza l'equivalenza quando i suoi valori mancano: la coppia non è
-    valutabile da entrambe, non è una vera discrepanza semantica.
-
-    Vale ``-1`` quando la copertura non è definita (donor set vuoto o nessuna
-    coppia valutabile), così le regole senza donatori non vengono mai fuse.
-    """
     if left.present_mask.shape != right.present_mask.shape:
         return -1.0
     common = left.present_mask & right.present_mask
@@ -510,8 +717,17 @@ def similarity(left: DonorInfo, right: DonorInfo) -> float:
 # --------------------------------------------------------------------------- #
 # Clustering
 # --------------------------------------------------------------------------- #
+# Esegue il complete linkage in Python quando scipy non è disponibile.
+#
+# A ogni passo unisce i due cluster con la distanza massima tra i membri più
+# vicina, purché non superi ``epsilon``. È un fallback per gruppi piccoli:
+# la versione con scipy è preferita per efficienza.
+#
+# @param distance: matrice quadrata delle distanze, con diagonale a zero.
+# @param epsilon: soglia massima di distanza per unire due cluster.
+# @return: lista di etichette, una per riga della matrice; etichette uguali
+#     indicano lo stesso cluster.
 def _complete_linkage_fallback(distance: np.ndarray, epsilon: float) -> list[int]:
-    """Complete linkage senza scipy, per gruppi piccoli."""
     n = distance.shape[0]
     clusters: list[list[int]] = [[i] for i in range(n)]
     while len(clusters) > 1:
@@ -536,27 +752,42 @@ def _complete_linkage_fallback(distance: np.ndarray, epsilon: float) -> list[int
     return labels.tolist()
 
 
+# Raggruppa regole equivalenti dello stesso RHS e della stessa soglia.
+#
+# Calcola la similarità per ogni coppia, la trasforma in distanza
+# ``1 - similarità`` e applica il complete linkage. Una similarità non
+# definita (``-1``) viene trattata come distanza ``2``: le regole senza
+# donatori restano separate. Se ``verbose`` è attivo, stampa le coppie
+# recuperate grazie alla gestione dei valori mancanti.
+#
+# @param rules: regole dello stesso gruppo, ordinate per indice.
+# @param donor_infos: maschere e metriche di ogni regola.
+# @param epsilon: tolleranza massima di distanza per stare nello stesso
+#     cluster; la soglia di copertura è ``1 - epsilon``.
+# @param attributes: schema completo, usato solo per il messaggio verbose.
+# @param verbose: se ``True`` stampa le coppie recuperate.
+# @return: lista di cluster (ognuno con regole ordinate per indice) e
+#     matrice di similarità usata per la scelta della rappresentante.
 def cluster_group(
     rules: list[RFD],
-    infos: dict[int, DonorInfo],
+    donor_infos: dict[int, DonorInfo],
     epsilon: float,
     attributes: tuple[str, ...] | None = None,
     verbose: bool = False,
 ) -> tuple[list[list[RFD]], np.ndarray]:
-    """Cluster completo delle regole di un gruppo (stesso RHS e soglia RHS)."""
     n = len(rules)
     if n == 1:
         return [rules], np.zeros((1, 1), dtype=np.float64)
 
-    sim = np.full((n, n), -1.0, dtype=np.float64)
+    similarity_matrix = np.full((n, n), -1.0, dtype=np.float64)
     for i in range(n):
         for j in range(i + 1, n):
             left, right = rules[i], rules[j]
-            value = similarity(infos[left.index], infos[right.index])
-            sim[i, j] = value
-            sim[j, i] = value
+            value = similarity(donor_infos[left.index], donor_infos[right.index])
+            similarity_matrix[i, j] = value
+            similarity_matrix[j, i] = value
             if verbose and value >= 1.0 - epsilon:
-                raw = similarity_raw(infos[left.index], infos[right.index])
+                raw = similarity_raw(donor_infos[left.index], donor_infos[right.index])
                 if raw < 1.0 - epsilon:
                     diff = set()
                     if attributes is not None:
@@ -571,7 +802,7 @@ def cluster_group(
                         flush=True,
                     )
 
-    distance = np.where(sim < 0, 2.0, 1.0 - sim)
+    distance = np.where(similarity_matrix < 0, 2.0, 1.0 - similarity_matrix)
     np.fill_diagonal(distance, 0.0)
 
     if _HAS_SCIPY:
@@ -588,57 +819,71 @@ def cluster_group(
     cluster_list = [
         sorted(members, key=lambda r: r.index) for members in clusters.values()
     ]
-    return cluster_list, sim
+    return cluster_list, similarity_matrix
 
 
 # --------------------------------------------------------------------------- #
 # Scelta della rappresentante
 # --------------------------------------------------------------------------- #
+# Descrive la scelta della rappresentante dentro un cluster.
+#
+# I campi sono:
+# - ``representative``: regola eletta;
+# - ``eligible``: candidati rimasti dopo il Criterio 1 e il vincolo chiave;
+# - ``scores``: somma delle distanze di ogni regola del cluster dalle altre;
+# - ``min_lhs_size``: dimensione minima del LHS nel cluster;
+# - ``key_relaxed``: ``True`` se, per evitare una regola chiave, è stato
+#   necessario accettare un LHS più lungo.
 @dataclass
 class RepresentativeChoice:
     representative: RFD
-    eligible: list[RFD]          # candidati dopo il Criterio 1 (e vincolo chiave)
+    eligible: list[RFD]
     scores: dict[int, float]
     min_lhs_size: int
-    key_relaxed: bool            # True se il vincolo "non chiave" ha richiesto
-                                # di rinunciare al LHS minimo
+    key_relaxed: bool
 
 
+# Sceglie una sola rappresentante applicando i due criteri del cluster.
+#
+# Procedura:
+# 1. **Condizioni ridondanti**: tiene le regole con il numero minimo di
+#    attributi LHS.
+# 2. **Regola centrale**: tra quelle, sceglie la regola che minimizza la
+#    somma delle distanze da tutte le altre; a parità, la prima nel file.
+#
+# Se la soglia RHS è 0 e la scelta cadrebbe su una regola chiave, preferisce
+# la regola non chiave più centrale. Se tutte le regole del LHS minimo sono
+# chiave, accetta un LHS più lungo e segnala ``key_relaxed=True``.
+#
+# @param cluster: regole equivalenti che formano il cluster.
+# @param rules: tutte le regole del gruppo, nell'ordine della matrice
+#     ``similarity_matrix``.
+# @param donor_infos: maschere e metriche di ogni regola.
+# @param similarity_matrix: matrice di similarità del gruppo.
+# @return: un ``RepresentativeChoice`` con la regola scelta, i candidati, i
+#     punteggi e l'eventuale rilassamento del vincolo chiave.
 def choose_representative(
     cluster: list[RFD],
     rules: list[RFD],
-    infos: dict[int, DonorInfo],
-    sim: np.ndarray,
+    donor_infos: dict[int, DonorInfo],
+    similarity_matrix: np.ndarray,
 ) -> RepresentativeChoice:
-    """Sceglie la rappresentante con i due soli criteri del cluster.
+    positions = {rule.index: position for position, rule in enumerate(rules)}
 
-    1. Eliminazione delle condizioni ridondanti: si tengono le regole con il
-       numero minimo di attributi LHS.
-    2. Eliminazione degli estremi: tra quelle, si sceglie la regola baricentrica,
-       cioè quella che minimizza la somma delle distanze da tutte le altre;
-       a parità, la prima nell'ordine del file.
-
-    Se la soglia RHS è 0 e la scelta cadrebbe su una regola chiave, si sceglie
-    la regola non chiave più centrale. Se tutte le regole del LHS minimo sono
-    chiave, il vincolo operativo prevale e si considerano le non chiave anche
-    con LHS più lungo (key_relaxed=True).
-    """
-    local = {rule.index: position for position, rule in enumerate(rules)}
-
-    min_lhs_size = min(infos[rule.index].lhs_size for rule in cluster)
+    min_lhs_size = min(donor_infos[rule.index].lhs_size for rule in cluster)
     candidates = [
         rule for rule in cluster
-        if infos[rule.index].lhs_size == min_lhs_size
+        if donor_infos[rule.index].lhs_size == min_lhs_size
     ]
 
     key_relaxed = False
-    if any(infos[rule.index].key for rule in cluster):
-        non_key = [rule for rule in candidates if not infos[rule.index].key]
+    if any(donor_infos[rule.index].key for rule in cluster):
+        non_key = [rule for rule in candidates if not donor_infos[rule.index].key]
         if non_key:
             candidates = non_key
         else:
             all_non_key = [
-                rule for rule in cluster if not infos[rule.index].key
+                rule for rule in cluster if not donor_infos[rule.index].key
             ]
             if all_non_key:
                 candidates = all_non_key
@@ -648,12 +893,12 @@ def choose_representative(
 
     scores: dict[int, float] = {}
     for rule in cluster:
-        position = local[rule.index]
+        position = positions[rule.index]
         total = 0.0
         for other in cluster:
             if other.index == rule.index:
                 continue
-            value = sim[position, local[other.index]]
+            value = similarity_matrix[position, positions[other.index]]
             total += 1.0 - (value if value >= 0 else 0.0)
         scores[rule.index] = total
 
@@ -670,6 +915,16 @@ def choose_representative(
 # --------------------------------------------------------------------------- #
 # Pruning
 # --------------------------------------------------------------------------- #
+# Registra un cluster e la rappresentante che sopravvive al pruning.
+#
+# I campi sono:
+# - ``position``: indice della prima regola del cluster, usato per l'ordine
+#   del file di output;
+# - ``representative``: regola scritta nel file potato;
+# - ``cluster``: tutte le regole del cluster;
+# - ``rules``: tutte le regole del gruppo, necessarie per i punteggi;
+# - ``choice``: dettagli della scelta della rappresentante;
+# - ``group_key``: coppia ``(RHS, soglia RHS)`` del gruppo.
 @dataclass
 class KeptRecord:
     position: int
@@ -680,6 +935,21 @@ class KeptRecord:
     group_key: tuple[str, float]
 
 
+# Esegue l'intera potatura e restituisce i cluster con le rappresentanti.
+#
+# Le regole sono raggruppate per ``(RHS, soglia RHS)``; dentro ogni gruppo
+# vengono clusterizzate e per ogni cluster viene scelta una rappresentante.
+# Il record conserva la posizione della prima regola del cluster, così il
+# file potato mantiene l'ordine posizionale usato da RENUVER.
+#
+# @param rfds: regole lette dal file RFD.
+# @param attributes: schema completo della relazione.
+# @param relation: dataset con i valori mancanti.
+# @param epsilon: tolleranza di copertura per l'equivalenza.
+# @param verbose: se ``True`` stampa le coppie recuperate.
+# @return: lista di ``KeptRecord`` ordinata per posizione, dizionario delle
+#     informazioni sui donatori e gruppi usati per il report.
+# @throws ValueError: se una regola o una matrice non è coerente.
 def prune(
     rfds: list[RFD],
     attributes: tuple[str, ...],
@@ -687,7 +957,7 @@ def prune(
     epsilon: float,
     verbose: bool = False,
 ) -> tuple[list[KeptRecord], dict[int, DonorInfo], dict[tuple[str, float], list[RFD]]]:
-    infos, _contexts = compute_donor_info(rfds, attributes, relation)
+    donor_infos, _contexts = compute_donor_info(rfds, attributes, relation)
 
     groups: dict[tuple[str, float], list[RFD]] = defaultdict(list)
     for rfd in rfds:
@@ -696,11 +966,11 @@ def prune(
     records: list[KeptRecord] = []
     for group_key, group_rules in sorted(groups.items()):
         group_rules = sorted(group_rules, key=lambda r: r.index)
-        clusters, sim = cluster_group(
-            group_rules, infos, epsilon, attributes, verbose
+        clusters, similarity_matrix = cluster_group(
+            group_rules, donor_infos, epsilon, attributes, verbose
         )
         for cluster in clusters:
-            choice = choose_representative(cluster, group_rules, infos, sim)
+            choice = choose_representative(cluster, group_rules, donor_infos, similarity_matrix)
             records.append(
                 KeptRecord(
                     position=min(rule.index for rule in cluster),
@@ -712,43 +982,80 @@ def prune(
                 )
             )
     records.sort(key=lambda record: record.position)
-    return records, infos, groups
+    return records, donor_infos, groups
 
 
 # --------------------------------------------------------------------------- #
 # Report
 # --------------------------------------------------------------------------- #
-def _fmt_rule(rfd: RFD, attributes: tuple[str, ...]) -> str:
+# Formatta una regola per le tabelle Markdown del report.
+#
+# @param rfd: regola da formattare.
+# @param attributes: schema completo della relazione.
+# @return: stringa nel formato ``#indice `regola canonica```.
+# @throws ValueError: se la regola non è coerente con lo schema.
+def _format_rule(rfd: RFD, attributes: tuple[str, ...]) -> str:
     return f"#{rfd.index} `{rfd.canonical(attributes)}`"
 
 
+# Spiega in italiano perché una regola non è la rappresentante.
+#
+# La priorità dei motivi è: regola chiave (solo RHS 0), condizioni
+# ridondanti, punteggio peggiore, parità di punteggio, variante meno
+# centrale. Il testo è usato nel report e nell'elenco dei cluster.
+#
+# @param rule: regola scartata.
+# @param record: cluster e rappresentante di riferimento.
+# @param donor_infos: metriche e maschere di tutte le regole.
+# @return: frase breve e leggibile con il motivo dello scarto.
 def _discard_reason(
     rule: RFD,
     record: KeptRecord,
-    infos: dict[int, DonorInfo],
+    donor_infos: dict[int, DonorInfo],
 ) -> str:
-    info = infos[rule.index]
-    rep_info = infos[record.representative.index]
+    info = donor_infos[rule.index]
+    representative_info = donor_infos[record.representative.index]
     if info.key and record.group_key[1] == 0.0:
         return "regola chiave (nessuna coppia soddisfa il LHS)"
-    if info.lhs_size > rep_info.lhs_size:
-        extra = info.lhs_size - rep_info.lhs_size
+    if info.lhs_size > representative_info.lhs_size:
+        extra = info.lhs_size - representative_info.lhs_size
         return f"condizione ridondante ({extra} attributo/i in più del rappresentante)"
-    rep_score = record.choice.scores.get(record.representative.index, 0.0)
+    representative_score = record.choice.scores.get(record.representative.index, 0.0)
     score = record.choice.scores.get(rule.index, 0.0)
-    if score > rep_score + 1e-9:
-        return f"sbilanciata (somma distanze {score:.4f} contro {rep_score:.4f})"
-    if abs(score - rep_score) <= 1e-9:
+    if score > representative_score + 1e-9:
+        return f"sbilanciata (somma distanze {score:.4f} contro {representative_score:.4f})"
+    if abs(score - representative_score) <= 1e-9:
         return "a parità di distanza, si tiene la prima nell'ordine del file"
     return "variante meno centrale"
 
 
+# Genera il report Markdown completo di una esecuzione di potatura.
+#
+# Il report contiene configurazione, riepilogo, lettura del risultato,
+# esempi dei due criteri, elenco dei cluster con più di una regola,
+# esempio di regole non fuse e limiti dell'esecuzione. È pensato per essere
+# letto da uno studente o da un docente, non solo per il debug.
+#
+# @param records: cluster sopravvissuti con la loro rappresentante.
+# @param donor_infos: maschere e metriche di tutte le regole.
+# @param groups: regole raggruppate per ``(RHS, soglia RHS)``.
+# @param attributes: schema completo della relazione.
+# @param initial_count: numero di RFD nel file originale.
+# @param epsilon: tolleranza usata per l'equivalenza.
+# @param rfd_name: nome del file RFD originale.
+# @param dataset_name: nome del dataset usato.
+# @param dataset_key: nome del dataset specifico, usato nel titolo.
+# @param threshold: soglia di scoperta X.
+# @param output_path: percorso del CSV potato, citato nel report.
+# @return: il report completo come stringa Markdown.
+# @throws ValueError: se una regola non è coerente con lo schema o manca
+#     una soglia.
 def build_report(
     records: list[KeptRecord],
-    infos: dict[int, DonorInfo],
+    donor_infos: dict[int, DonorInfo],
     groups: dict[tuple[str, float], list[RFD]],
     attributes: tuple[str, ...],
-    initial: int,
+    initial_count: int,
     epsilon: float,
     rfd_name: str,
     dataset_name: str,
@@ -756,13 +1063,15 @@ def build_report(
     threshold: int,
     output_path: Path,
 ) -> str:
-    kept = len(records)
-    removed = initial - kept
-    reduction = 100.0 * removed / initial if initial else 0.0
-    multi = [record for record in records if len(record.cluster) > 1]
+    kept_count = len(records)
+    removed_count = initial_count - kept_count
+    reduction = (
+        100.0 * removed_count / initial_count if initial_count else 0.0
+    )
+    multi_rule_clusters = [record for record in records if len(record.cluster) > 1]
     singletons = [record for record in records if len(record.cluster) == 1]
-    empty_donor = [info for info in infos.values() if info.size == 0]
-    speedup_factor = (initial / kept) ** 2 if kept else float("inf")
+    empty_donor_infos = [info for info in donor_infos.values() if info.size == 0]
+    speedup_factor = (initial_count / kept_count) ** 2 if kept_count else float("inf")
 
     lines: list[str] = []
     lines.append(f"# Potatura semantica delle RFD — {dataset_key}, soglia di scoperta X={threshold}")
@@ -789,15 +1098,15 @@ def build_report(
     lines.append("")
     lines.append("| metrica | valore |")
     lines.append("|---|---:|")
-    lines.append(f"| RFD iniziali | {initial} |")
-    lines.append(f"| RFD dopo il pruning | {kept} |")
-    lines.append(f"| RFD rimosse | {removed} |")
+    lines.append(f"| RFD iniziali | {initial_count} |")
+    lines.append(f"| RFD dopo il pruning | {kept_count} |")
+    lines.append(f"| RFD rimosse | {removed_count} |")
     lines.append(f"| Riduzione | {reduction:.1f}% |")
     lines.append(f"| Gruppi (RHS, soglia RHS) | {len(groups)} |")
     lines.append(f"| Cluster totali | {len(records)} |")
-    lines.append(f"| Cluster con più di una RFD | {len(multi)} |")
+    lines.append(f"| Cluster con più di una RFD | {len(multi_rule_clusters)} |")
     lines.append(f"| Cluster da una sola RFD | {len(singletons)} |")
-    lines.append(f"| RFD con donor set vuoto (non fuse) | {len(empty_donor)} |")
+    lines.append(f"| RFD con donor set vuoto (non fuse) | {len(empty_donor_infos)} |")
     lines.append(
         f"| Stima del fattore quadratico (iniziali/finali)^2 | {speedup_factor:.2f}x |"
     )
@@ -806,111 +1115,115 @@ def build_report(
     # ---------------------------------------------------------- reading
     global_min = (
         min(
-            similarity(infos[a.index], infos[b.index])
-            for record in multi
+            similarity(donor_infos[a.index], donor_infos[b.index])
+            for record in multi_rule_clusters
             for i, a in enumerate(record.cluster)
             for b in record.cluster[i + 1:]
         )
-        if multi
+        if multi_rule_clusters
         else float("nan")
     )
     lines.append("## Lettura del risultato")
     lines.append("")
     lines.append(
-        f"La riduzione è {reduction:.1f}% ({removed} regole su {initial}). Le "
+        f"La riduzione è {reduction:.1f}% ({removed_count} regole su {initial_count}). Le "
         "regole con donor set vuoto non hanno una copertura definita e restano "
         "singleton; per questo una parte delle regole non viene fusa. Non c'è "
         "nessun filtro di supporto: dentro ogni cluster la rappresentante è "
         "scelta solo con i due criteri (LHS minimo e regola centrale)."
     )
-    if multi:
+    if multi_rule_clusters:
         lines.append(
-            f"Nei {len(multi)} cluster fusi la copertura reciproca minima è "
+            f"Nei {len(multi_rule_clusters)} cluster fusi la copertura reciproca minima è "
             f"{global_min:.4f}, sopra la soglia {1 - epsilon:.2f}."
         )
     lines.append("")
 
     # ------------------------------------------------- criterion 1 example
-    def write_rule_table(display: list[RFD], record: KeptRecord) -> None:
-        rep = record.representative
-        rep_info = infos[rep.index]
+    # Scrive una tabella di esempio con regole, donatori e distanze.
+    #
+    # @param displayed_rules: regole da mostrare, nell'ordine desiderato.
+    # @param record: cluster di riferimento per il punteggio e lo scarto.
+    def write_rule_table(displayed_rules: list[RFD], record: KeptRecord) -> None:
+        representative = record.representative
+        representative_info = donor_infos[representative.index]
         lines.append(
             "| # | regola | attributi LHS | donatori | somma distanze | "
             "distanza dal rappresentante | esito |"
         )
         lines.append("|---:|---|---:|---:|---:|---:|---|")
-        for rule in display:
-            info = infos[rule.index]
-            value = similarity(rep_info, info)
+        for rule in displayed_rules:
+            info = donor_infos[rule.index]
+            value = similarity(representative_info, info)
             distance = 1.0 - value if value >= 0 else float("inf")
-            if rule.index == rep.index:
-                esito = "**rappresentante**"
+            if rule.index == representative.index:
+                outcome = "**rappresentante**"
             else:
-                esito = _discard_reason(rule, record, infos)
+                outcome = _discard_reason(rule, record, donor_infos)
             lines.append(
                 f"| {rule.index} | `{rule.canonical(attributes)}` | "
                 f"{info.lhs_size} | {info.size} | "
                 f"{record.choice.scores.get(rule.index, 0.0):.4f} | "
-                f"{distance:.4f} | {esito} |"
+                f"{distance:.4f} | {outcome} |"
             )
 
     lines.append("## Esempio del Criterio 1 — eliminazione delle condizioni ridondanti")
     lines.append("")
-    crit1_options: list[tuple[int, int, int, KeptRecord, RFD]] = []
-    for record in multi:
-        rep = record.representative
-        rep_info = infos[rep.index]
-        rep_lhs = set(rep.lhs_attributes(attributes))
+    criterion1_options: list[tuple[int, int, int, KeptRecord, RFD]] = []
+    for record in multi_rule_clusters:
+        representative = record.representative
+        representative_info = donor_infos[representative.index]
+        representative_lhs = set(representative.lhs_attributes(attributes))
         extras = [
             rule for rule in record.cluster
-            if infos[rule.index].lhs_size > rep_info.lhs_size
+            if donor_infos[rule.index].lhs_size > representative_info.lhs_size
         ]
         if not extras:
             continue
         strict = [
             rule for rule in extras
-            if rep_lhs.issubset(set(rule.lhs_attributes(attributes)))
-            and similarity(rep_info, infos[rule.index]) >= 1.0 - 1e-12
+            if representative_lhs.issubset(set(rule.lhs_attributes(attributes)))
+            and similarity(representative_info, donor_infos[rule.index]) >= 1.0 - 1e-12
         ]
         if not strict:
             continue
-        extra = max(strict, key=lambda r: (infos[r.index].lhs_size, -r.index))
+        extra = max(strict, key=lambda r: (donor_infos[r.index].lhs_size, -r.index))
         # La dimensione del donor set serve solo a scegliere un esempio leggibile,
         # non è un criterio di pruning.
-        support = min(rep_info.size, infos[extra.index].size)
-        crit1_options.append(
-            (support, infos[extra.index].lhs_size - rep_info.lhs_size,
+        donor_support = min(representative_info.size, donor_infos[extra.index].size)
+        criterion1_options.append(
+            (donor_support, donor_infos[extra.index].lhs_size - representative_info.lhs_size,
              len(record.cluster), record, extra)
         )
-    if crit1_options:
-        _support, _extra, _n, record, extra = max(
-            crit1_options, key=lambda item: (item[0], item[1], item[2])
+    if criterion1_options:
+        _donor_support, _extra_rule, _cluster_size, record, extra = max(
+            criterion1_options, key=lambda item: (item[0], item[1], item[2])
         )
-        rep = record.representative
-        rep_info = infos[rep.index]
+        representative = record.representative
+        representative_info = donor_infos[representative.index]
         lines.append(
             f"Gruppo: RHS={record.group_key[0]}, soglia RHS="
             f"{record.group_key[1]:g}. Cluster di {len(record.cluster)} regole; "
-            f"rappresentante scelta: {_fmt_rule(rep, attributes)}."
+            f"rappresentante scelta: {_format_rule(representative, attributes)}."
         )
         lines.append("")
-        display = [rep, extra]
+        displayed_rules = [representative, extra]
         for rule in record.cluster:
-            if len(display) >= 3:
+            if len(displayed_rules) >= 3:
                 break
-            if rule not in display and infos[rule.index].lhs_size == rep_info.lhs_size:
-                display.append(rule)
-        display = sorted(display, key=lambda r: r.index)
-        write_rule_table(display, record)
+            if rule not in displayed_rules and donor_infos[rule.index].lhs_size == representative_info.lhs_size:
+                displayed_rules.append(rule)
+        displayed_rules = sorted(displayed_rules, key=lambda r: r.index)
+        write_rule_table(displayed_rules, record)
         lines.append("")
         lines.append(
-            f"La regola #{extra.index} ha {infos[extra.index].lhs_size} attributi "
-            f"LHS contro {rep_info.lhs_size} di #{rep.index}, ma ammette gli "
-            f"stessi donatori (distanza {1.0 - similarity(rep_info, infos[extra.index]):.4f}, "
+            f"La regola #{extra.index} ha {donor_infos[extra.index].lhs_size} attributi "
+            f"LHS contro {representative_info.lhs_size} di #{representative.index}, ma ammette gli "
+            f"stessi donatori (distanza {1.0 - similarity(representative_info, donor_infos[extra.index]):.4f}, "
             "quindi copertura 100%). L'attributo in più non discrimina nulla: è "
             "condizione ridondante. Il Criterio 1 tiene la regola più sintetica."
         )
-        if len(display) > 2:
+        if len(displayed_rules) > 2:
             lines.append(
                 "Le altre regole mostrate a parità di dimensionalità non sono "
                 "condizioni ridondanti: sono varianti equivalenti e vengono decise dal "
@@ -923,68 +1236,74 @@ def build_report(
     # ------------------------------------------------- criterion 2 example
     lines.append("## Esempio del Criterio 2 — eliminazione degli estremi e regola centrale")
     lines.append("")
-    crit2_options: list[tuple[float, int, KeptRecord, RFD]] = []
-    for record in multi:
-        rep = record.representative
-        rep_info = infos[rep.index]
-        same_size = [
+    criterion2_options: list[tuple[float, int, KeptRecord, RFD]] = []
+    for record in multi_rule_clusters:
+        representative = record.representative
+        representative_info = donor_infos[representative.index]
+        same_lhs_size = [
             rule for rule in record.cluster
-            if infos[rule.index].lhs_size == rep_info.lhs_size
+            if donor_infos[rule.index].lhs_size == representative_info.lhs_size
         ]
-        if len(same_size) < 2:
+        if len(same_lhs_size) < 2:
             continue
-        scores = [record.choice.scores.get(rule.index, 0.0) for rule in same_size]
+        scores = [record.choice.scores.get(rule.index, 0.0) for rule in same_lhs_size]
         spread = max(scores) - min(scores)
         if spread <= 1e-9:
             continue
-        extreme = max(same_size, key=lambda r: (record.choice.scores.get(r.index, 0.0), -r.index))
-        crit2_options.append((spread, len(same_size), record, extreme))
-    if crit2_options:
-        _spread, _n, record, extreme = max(
-            crit2_options, key=lambda item: (item[0], item[1], -item[2].position)
+        extreme = max(same_lhs_size, key=lambda r: (record.choice.scores.get(r.index, 0.0), -r.index))
+        criterion2_options.append((spread, len(same_lhs_size), record, extreme))
+    if criterion2_options:
+        _score_spread, _cluster_size, record, extreme = max(
+            criterion2_options, key=lambda item: (item[0], item[1], -item[2].position)
         )
-        rep = record.representative
-        rep_info = infos[rep.index]
-        rep_score = record.choice.scores.get(rep.index, 0.0)
+        representative = record.representative
+        representative_info = donor_infos[representative.index]
+        representative_score = record.choice.scores.get(representative.index, 0.0)
         lines.append(
             f"Gruppo: RHS={record.group_key[0]}, soglia RHS="
             f"{record.group_key[1]:g}. Cluster di {len(record.cluster)} regole; "
-            f"rappresentante scelta: {_fmt_rule(rep, attributes)}."
+            f"rappresentante scelta: {_format_rule(representative, attributes)}."
         )
         lines.append("")
-        display = [rep, extreme]
-        same_set = [
+        displayed_rules = [representative, extreme]
+        same_lhs_set = [
             rule for rule in record.cluster
-            if rule not in display
-            and infos[rule.index].lhs_size == rep_info.lhs_size
-            and rule.lhs_attributes(attributes) == rep.lhs_attributes(attributes)
+            if rule not in displayed_rules
+            and donor_infos[rule.index].lhs_size == representative_info.lhs_size
+            and rule.lhs_attributes(attributes) == representative.lhs_attributes(attributes)
         ]
-        if same_set:
-            display.append(same_set[0])
-        different = [
+        if same_lhs_set:
+            displayed_rules.append(same_lhs_set[0])
+        different_lhs_rules = [
             rule for rule in record.cluster
-            if rule not in display
-            and infos[rule.index].lhs_size == rep_info.lhs_size
-            and rule.lhs_attributes(attributes) != rep.lhs_attributes(attributes)
-            and record.choice.scores.get(rule.index, 0.0) > rep_score + 1e-9
+            if rule not in displayed_rules
+            and donor_infos[rule.index].lhs_size == representative_info.lhs_size
+            and rule.lhs_attributes(attributes) != representative.lhs_attributes(attributes)
+            and record.choice.scores.get(rule.index, 0.0) > representative_score + 1e-9
         ]
-        if different:
-            display.append(max(different, key=lambda r: (record.choice.scores.get(r.index, 0.0), -r.index)))
-        display = sorted(display, key=lambda r: r.index)
-        write_rule_table(display, record)
+        if different_lhs_rules:
+            displayed_rules.append(max(different_lhs_rules, key=lambda r: (record.choice.scores.get(r.index, 0.0), -r.index)))
+        displayed_rules = sorted(displayed_rules, key=lambda r: r.index)
+        write_rule_table(displayed_rules, record)
         lines.append("")
+        outliers = [
+            r for r in same_lhs_size
+            if r.index != representative.index
+            and record.choice.scores.get(r.index, 0.0) > representative_score + 1e-9
+        ]
+        outliers_text = ", ".join(f"#{r.index}" for r in outliers) or "nessuno"
         lines.append(
-            f"Tra le regole rimaste a parità di dimensionalità (2 attributi), "
-            f"#{rep.index} ha la somma di distanze minima ({rep_score:.4f}). "
-            f"Le regole con lo stesso insieme LHS del rappresentante hanno lo "
-            "stesso punteggio: sono comportamentalmente identiche e, a parità, "
-            "si tiene la prima. Gli estremi (#110, #111, #114 nel cluster) hanno "
-            "punteggi più alti; il più sbilanciato è "
-            f"#{extreme.index} ({record.choice.scores.get(extreme.index, 0.0):.4f}). "
-            "L'insieme esatto degli attributi degli estremi può essere diverso "
-            "(#110/#111 usano addr e name, #114 usa city e name): il cluster è "
-            "comportamentale, quindi il Criterio 2 misura la distanza, non "
-            "l'identità sintattica."
+            f"Tra le regole rimaste a parità di dimensionalità "
+            f"({representative_info.lhs_size} attributi), #{representative.index} ha la somma di "
+            f"distanze minima ({representative_score:.4f}). Le regole con lo stesso "
+            "insieme LHS del rappresentante possono avere lo stesso punteggio: "
+            "sono comportamentalmente identiche e, a parità, si tiene la "
+            "prima. Gli estremi con punteggio più alto sono: "
+            f"{outliers_text}; il più sbilanciato è #{extreme.index} "
+            f"({record.choice.scores.get(extreme.index, 0.0):.4f}). "
+            "L'insieme esatto degli attributi degli estremi può essere diverso: "
+            "il cluster è comportamentale, quindi il Criterio 2 misura la "
+            "distanza, non l'identità sintattica."
         )
     else:
         lines.append(
@@ -996,25 +1315,31 @@ def build_report(
     # -------------------------------------------------------- cluster index
     lines.append("## Elenco dei cluster con più di una regola")
     lines.append("")
-    if multi:
+    if multi_rule_clusters:
         lines.append(
             "| gruppo | rappresentante | regole rimosse | motivi |"
         )
         lines.append("|---|---|---|---|")
-        for record in sorted(multi, key=lambda r: r.position):
-            rep = record.representative
-            removed = [rule for rule in record.cluster if rule.index != rep.index]
+        for record in sorted(multi_rule_clusters, key=lambda r: r.position):
+            representative = record.representative
+            removed_rules = [
+                rule
+                for rule in record.cluster
+                if rule.index != representative.index
+            ]
             reasons = Counter(
-                _discard_reason(rule, record, infos).split(" (")[0]
-                for rule in removed
+                _discard_reason(rule, record, donor_infos).split(" (")[0]
+                for rule in removed_rules
             )
-            removed_text = ", ".join(f"#{rule.index}" for rule in removed)
+            removed_text = ", ".join(
+                f"#{rule.index}" for rule in removed_rules
+            )
             reason_text = "; ".join(
                 f"{reason} × {count}" for reason, count in reasons.most_common()
             )
             lines.append(
                 f"| RHS={record.group_key[0]}, soglia "
-                f"{record.group_key[1]:g} | #{rep.index} `{rep.canonical(attributes)}` | "
+                f"{record.group_key[1]:g} | #{representative.index} `{representative.canonical(attributes)}` | "
                 f"{removed_text} | {reason_text} |"
             )
     else:
@@ -1025,39 +1350,39 @@ def build_report(
     lines.append("## Esempio di regole NON fuse")
     lines.append("")
     non_merged: list[tuple[int, float, RFD, RFD, tuple[float, float]]] = []
-    worst_any: tuple[float, RFD, RFD] | None = None
+    worst_pair: tuple[float, RFD, RFD] | None = None
     for group_rules in groups.values():
         for i, left in enumerate(group_rules):
             for right in group_rules[i + 1:]:
-                value = similarity(infos[left.index], infos[right.index])
-                if worst_any is None or value < worst_any[0]:
-                    worst_any = (value, left, right)
+                value = similarity(donor_infos[left.index], donor_infos[right.index])
+                if worst_pair is None or value < worst_pair[0]:
+                    worst_pair = (value, left, right)
                 common = (
-                    infos[left.index].present_mask & infos[right.index].present_mask
+                    donor_infos[left.index].present_mask & donor_infos[right.index].present_mask
                 )
                 pair = coverage_pair(
-                    infos[left.index].mask, infos[right.index].mask, common=common
+                    donor_infos[left.index].mask, donor_infos[right.index].mask, common=common
                 )
                 if pair is not None and value < 1.0 - epsilon:
-                    support = min(infos[left.index].size, infos[right.index].size)
-                    non_merged.append((support, value, left, right, pair))
+                    donor_support = min(donor_infos[left.index].size, donor_infos[right.index].size)
+                    non_merged.append((donor_support, value, left, right, pair))
     pair: tuple[float, float] | None = None
     if non_merged:
         # Prefer pairs with a non-trivial donor set, then the lowest coverage.
-        _support, value, left, right, pair = max(
+        _donor_support, value, left, right, pair = max(
             non_merged, key=lambda item: (item[0], -item[1])
         )
         worst = (value, left, right)
     else:
-        worst = worst_any
+        worst = worst_pair
     if worst is not None and worst[0] < 1.0 - epsilon:
         value, left, right = worst
         if pair is None:
             common = (
-                infos[left.index].present_mask & infos[right.index].present_mask
+                donor_infos[left.index].present_mask & donor_infos[right.index].present_mask
             )
             pair = coverage_pair(
-                infos[left.index].mask, infos[right.index].mask, common=common
+                donor_infos[left.index].mask, donor_infos[right.index].mask, common=common
             )
         lines.append(
             f"Due regole dello stesso gruppo (RHS={left.rhs}, "
@@ -1068,11 +1393,11 @@ def build_report(
         lines.append("|---:|---|---:|")
         lines.append(
             f"| {left.index} | `{left.canonical(attributes)}` | "
-            f"{infos[left.index].size} |"
+            f"{donor_infos[left.index].size} |"
         )
         lines.append(
             f"| {right.index} | `{right.canonical(attributes)}` | "
-            f"{infos[right.index].size} |"
+            f"{donor_infos[right.index].size} |"
         )
         lines.append("")
         if pair is None:
@@ -1090,12 +1415,6 @@ def build_report(
                 "diversi: restano separate."
             )
             lines.append("")
-            lines.append(
-                "Con la stessa struttura LHS (`{name, phone, type}`) ci sono "
-                "anche #4 e #5: donatori 1 e 2, nessuno in comune, quindi "
-                "restano separate. Il supporto è piccolo, ma la divergenza è "
-                "netta."
-            )
     else:
         lines.append(
             "Tutte le coppie dei gruppi considerati sono risultate equivalenti "
@@ -1108,9 +1427,9 @@ def build_report(
     lines.append("")
     lines.append(
         "Se il costo dominante di RENUVER è quadratico nel numero di regole, "
-        f"passare da {initial} a {kept} regole riduce il termine quadratico di "
+        f"passare da {initial_count} a {kept_count} regole riduce il termine quadratico di "
         f"circa **{speedup_factor:.1f} volte** "
-        f"(({initial}/{kept})²). È una stima del termine dominante, non una "
+        f"(({initial_count}/{kept_count})²). È una stima del termine dominante, non una "
         "misura: il tempo reale dipende anche dal numero di controlli per "
         "regola, dalla lunghezza delle regole e dall'implementazione. La misura "
         "vera richiede il test con il JAR di RENUVER."
@@ -1121,13 +1440,12 @@ def build_report(
     lines.append("## Limiti di questa prima esecuzione")
     lines.append("")
     lines.append(
-        f"- In questa esecuzione {len(empty_donor)} regole hanno donor set "
-        "vuoto: 2 sono `name` e `addr` (nessun valore mancante nel dataset), "
-        "le altre hanno condizioni LHS che nessuna coppia asimmetrica soddisfa "
-        "su questa versione dei dati. Restano singleton: la copertura non è "
-        "definita. Il metodo si potrà applicare anche a loro con una versione "
-        "del dataset che renda mancanti più celle, oppure misurando "
-        "l'equivalenza sul lato veto (LHS)."
+        f"- In questa esecuzione {len(empty_donor_infos)} regole hanno donor set "
+        "vuoto: nessuna coppia asimmetrica soddisfa il LHS, oppure il RHS non "
+        "ha valori mancanti su questa versione dei dati. Restano singleton: "
+        "la copertura non è definita. Il metodo si potrà applicare anche a "
+        "loro con una versione del dataset che renda mancanti più celle, "
+        "oppure misurando l'equivalenza sul lato veto (LHS)."
     )
     lines.append(
         "- Il raggruppamento usa la stessa soglia RHS esatta; le fasce vicine "
@@ -1153,6 +1471,19 @@ def build_report(
 # --------------------------------------------------------------------------- #
 # Main
 # --------------------------------------------------------------------------- #
+# Esegue la potatura da riga di comando e scrive CSV e report.
+#
+# Legge il file RFD e il dataset indicati (o ricavati dalla famiglia),
+# calcola i donatori, esegue il pruning, scrive il CSV delle rappresentanti
+# e il report Markdown nella cartella ``output/<famiglia>/<dataset>/soglia_<n>/``.
+# Con ``--no-report`` scrive solo il CSV; con ``--non-stampare-report``
+# scrive il report su file senza stamparlo a video.
+#
+# @param argv: argomenti della riga di comando; ``None`` usa ``sys.argv``.
+# @return: ``0`` in caso di successo.
+# @throws FileNotFoundError: se il file RFD o il dataset non esistono.
+# @throws ValueError: se i file non rispettano il formato atteso.
+# @throws OSError: se non è possibile creare la cartella di output.
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Potatura semantica basata sui donatori ammessi.",
@@ -1176,6 +1507,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--non-stampare-report",
+        dest="silent_report",
         action="store_true",
         help="scrive il report su file ma non lo stampa a video",
     )
@@ -1202,7 +1534,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Tolleranza: {args.epsilon:g}")
     print()
 
-    records, infos, groups = prune(
+    records, donor_infos, groups = prune(
         rfds, attributes, relation, args.epsilon, verbose=args.verbose
     )
 
@@ -1225,7 +1557,7 @@ def main(argv: list[str] | None = None) -> int:
             handle.write(record.representative.raw + "\n")
 
     if args.no_report:
-        empty = sum(1 for info in infos.values() if info.size == 0)
+        empty = sum(1 for info in donor_infos.values() if info.size == 0)
         print(
             f"RFD iniziali: {len(rfds)}; dopo: {len(records)}; "
             f"rimosse: {len(rfds) - len(records)} "
@@ -1237,10 +1569,10 @@ def main(argv: list[str] | None = None) -> int:
 
     report = build_report(
         records=records,
-        infos=infos,
+        donor_infos=donor_infos,
         groups=groups,
         attributes=attributes,
-        initial=len(rfds),
+        initial_count=len(rfds),
         epsilon=args.epsilon,
         rfd_name=rfd_path.name,
         dataset_name=dataset_path.name,
@@ -1253,7 +1585,7 @@ def main(argv: list[str] | None = None) -> int:
         / f"resoconto_pruning_{dataset_stem}_soglia_{args.threshold}.md"
     )
     report_path.write_text(report, encoding="utf-8")
-    if not args.non_stampare_report:
+    if not args.silent_report:
         print(report)
     print(f"Report scritto in: {report_path}")
     print(f"File RFD potato scritto in: {output_path}")
